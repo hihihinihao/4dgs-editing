@@ -1,0 +1,1 @@
+Namespace(sh_degree=3, source_path='/mnt/d/100-Study/110-materials/116-year3semester2/3D/project', model_path='./output/a05f4e81-c', images='images', depths='', resolution=-1, white_background=False, train_test_exp=False, data_device='cuda', eval=False)

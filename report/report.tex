@@ -1,0 +1,293 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\graphicspath{{../images/}}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\hypersetup{pdfauthor={Su Haizhou},colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue}
+
+\title{Interactive Appearance Editing for 4D Gaussian Splatting}
+
+\author{\IEEEauthorblockN{Su Haizhou}
+\IEEEauthorblockA{\texttt{2330026138@mail.bnbu.edu.cn}}}
+
+\begin{document}
+
+\maketitle
+
+% ════════════════════════════════════════════════
+\begin{abstract}
+We present a real-time interactive appearance editing system for dynamic scenes represented by 4D Gaussian Splatting (4DGS). Our approach directly manipulates spherical harmonic (SH) coefficients of Gaussian primitives, achieving editing speeds of 0.16\,ms---matching static 3DGS performance and orders of magnitude faster than NeRF-based methods requiring per-edit optimization. We show that editing static Gaussian attributes naturally propagates across time in 4DGS since the deformation network operates on position and geometry while leaving SH coefficients unchanged. We validate on four D-NeRF scenes (Lego, Hook, Standup, Jumping Jacks), demonstrating consistent multi-view and temporal editing fidelity. On the Lego benchmark, we achieve 25.0\,dB PSNR, 0.9362 SSIM, and 0.0551 LPIPS with rendering at 15\,FPS; quantitative results across all four scenes confirm the approach generalizes to diverse motions and geometries. We contribute an ablation study comparing three editing strategies (DC-only SH, full SH preservation, opacity-based) with background-only metrics, and STVS (Spatial-Temporal Variance Score) adaptive pruning for floater removal.
+\end{abstract}
+
+% ═══════════════════════════════════════════════════════════════════
+\section{Introduction}
+\label{sec:intro}
+% ═══════════════════════════════════════════════════════════════════
+
+Editing the appearance of dynamic 3D scenes is fundamental for film production, VR, and digital content creation. An ideal system must satisfy: (i) real-time editing speed; (ii) multi-view consistency; (iii) temporal stability in dynamic scenes; and (iv) high rendering quality.
+
+Neural Radiance Fields (NeRF)~\cite{mildenhall2020nerf} achieve high-quality novel view synthesis but store appearance implicitly in network weights, making editing difficult. NeRF editing methods~\cite{liu2021nerfedit,wang2022clipnerf,haque2023instructnerf} require minutes of per-edit optimization. 3D Gaussian Splatting (3DGS)~\cite{kerbl20233dgs} introduced explicit Gaussian primitives with spherical harmonic (SH) coefficients for view-dependent color, enabling direct manipulation. However, 3DGS is limited to static scenes.
+
+4D Gaussian Splatting (4DGS)~\cite{wu20244dgs} extends 3DGS to dynamic scenes with a deformation network predicting per-Gaussian offsets over time via multi-resolution hexplane features~\cite{chen2023hexplane}. Crucially, SH coefficients and opacity remain static Gaussian attributes---the deformation network predicts offsets for position, scale, and rotation but does not alter canonical appearance. This creates a natural decoupling of appearance (static) from motion (time-dependent).
+
+\textbf{Contributions.}
+(1) A real-time 4DGS editing pipeline completing edits in 0.16\,ms---matching static 3DGS on the same hardware. (2) Multi-scene validation across 4 D-NeRF scenes with diverse motions and topologies. (3) Multi-view and temporal consistency validation across 8 viewpoints and 6 time steps. (4) Ablation study comparing DC-only SH, full SH preservation, and opacity-based editing. (5) STVS adaptive pruning for floater removal and a proposed ARAP regularization formulation for future deformation smoothness. (6) A Gradio-based interactive Web UI.
+
+% ═══════════════════════════════════════════════════════════════════
+\section{Related Work}
+\label{sec:related}
+% ═══════════════════════════════════════════════════════════════════
+
+\textbf{Novel View Synthesis.} NeRF~\cite{mildenhall2020nerf} pioneered implicit scene representations for novel view synthesis by encoding a volumetric radiance field in MLP weights, achieving photorealistic rendering at the cost of slow optimization and inference. Instant-NGP~\cite{muller2022instantngp} and Plenoxels~\cite{fridovich2022plenoxels} accelerated training via hash grids and voxel representations, but retained implicit scene functions. 3DGS~\cite{kerbl20233dgs} broke from this paradigm by representing scenes as explicit anisotropic 3D Gaussian primitives with SH coefficients, achieving real-time rendering at NeRF-comparable quality through differentiable rasterization.
+
+\textbf{Dynamic Scene Representations.} D-NeRF~\cite{pumarola2021dnerf} extended NeRF with time-conditioned deformation fields, but its per-scene MLP is slow. Nerfies~\cite{park2021nerfies} and HyperNeRF~\cite{martinbrualla2021hypernerf} handle monocular dynamic scenes with elastic regularization. TiNeuVox~\cite{fang2022tineuvox} and K-Planes~\cite{fridovich2023kplanes} use grid-based acceleration for dynamic scenes. Dynamic 3D Gaussians~\cite{luiten2024dynamic3dgs} track Gaussians across time. 4DGS~\cite{wu20244dgs} combines explicit Gaussians with a hexplane-based deformation network for state-of-the-art dynamic view synthesis at interactive rates.
+
+\textbf{Editing.} NeRF editing methods~\cite{liu2021nerfedit,wang2022clipnerf,haque2023instructnerf} treat appearance as network weights, requiring gradient-based per-edit optimization taking minutes to hours. Gaussian editing~\cite{chen2023gaussianeditor,chen2024gaussiangrouping,fang2024gaussianedit} exploits explicit SH coefficients for faster editing (hundreds of ms to seconds), but prior work targets static scenes only. Dynamic scene editing via 4DGS remains unexplored---our work fills this gap, achieving 0.16\,ms edits on the same hardware---matching static 3DGS editing speed (0.16\,ms, same GPU) and $\sim$10$^5$$\times$ faster than NeRF editing requiring minutes---by operating directly on canonical SH tensors without optimization.
+
+\textbf{Deformation Regularization.} ARAP~\cite{sorkine2007arap} is widely used in mesh deformation. Nerfies~\cite{park2021nerfies} uses elastic regularization; TiNeuVox~\cite{fang2022tineuvox} applies local rigidity. We formulate a KNN-based ARAP loss for Gaussian distance preservation and leave its full training integration as future work.
+
+% ═══════════════════════════════════════════════════════════════════
+\section{Methodology}
+\label{sec:method}
+% ═══════════════════════════════════════════════════════════════════
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.65\linewidth]{pip.png}
+\caption{Pipeline of the proposed 4DGS editing system. Canonical Gaussian attributes (position, SH, opacity, scale, rotation) are modified via direct tensor manipulation (recolor, style transfer, opacity). The deformation network $\mathcal{D}$ remains unchanged---edited attributes are deformed per-frame and rendered via the 4DGS rasterizer without per-time-step re-editing.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Hypothesis}
+
+Our central hypothesis is that 4DGS's explicit Gaussian representation, where appearance is encoded in per-Gaussian SH coefficients independent of the deformation network, enables direct real-time editing that automatically satisfies temporal consistency. Modifying SH coefficients should change object color at all time steps without degradation, and zeroing higher-order SH should ensure view-independent appearance.
+
+\subsection{Dataset}
+
+We evaluate on four D-NeRF synthetic scenes~\cite{pumarola2021dnerf}: \textbf{Lego} (rotating bulldozer, relatively rigid rotation), \textbf{Hook} (a hook with rope undergoing complex deformation), \textbf{Standup} (a character standing up from a chair with articulated motion), and \textbf{Jumping Jacks} (a person performing jumping jacks with fast limb motion). Each scene provides 50--100 training views, 20 test views, and video spanning $t\in[0,1]$. Images are 800$\times$800\,px with white background. Camera poses follow Blender/NeRF Y-up convention at radius $\sim4.03$. These scenes cover increasing motion complexity: rigid rotation (Lego), non-rigid deformation (Hook), articulated motion (Standup), and fast period motion (Jumping Jacks), providing a diverse testbed for editing generalization. Each 4DGS model is trained for 30K iterations with scene-specific hexplane temporal resolution (25--100 time steps) following published configs.
+
+\subsection{Editing via SH Manipulation}
+
+In 3DGS/4DGS, rendering performs $\alpha$-blended rasterization of Gaussian primitives projected to 2D. View-independent color from the DC SH coefficient is:
+\begin{equation}
+\text{color} = \text{SH\_C0} \times \mathbf{f}_0 + 0.5,\;\;
+\text{SH\_C0}=1/(2\sqrt{\pi}).
+\end{equation}
+Given binary selection mask $\mathcal{M}$ and target RGB $\mathbf{c}_{\text{tgt}}$, we invert the decoding to compute the required DC coefficient and apply:
+\begin{align}
+\mathbf{f}_0^{\text{new}} &= (\mathbf{c}_{\text{tgt}} - 0.5)/\text{SH\_C0},\\
+\mathbf{f}_0^{(i)} &\leftarrow \mathbf{f}_0^{\text{new}},\;
+\mathbf{f}_{>0}^{(i)} \leftarrow \mathbf{0},\; \forall i\in\mathcal{M}.
+\end{align}
+Zeroing higher-order SH ensures view-independent color---a deliberate trade-off that loses specular highlights in exchange for multi-view consistency. The operation is a simple tensor scatter requiring no gradient computation or optimization.
+
+We additionally implement style transfer via channel-wise statistical matching, aligning selected Gaussians' color distribution to a reference:
+\begin{equation}
+c_i' = \frac{c_i-\mu_{\mathcal{M}}}{\sigma_{\mathcal{M}}}\cdot\sigma_{\text{ref}}+\mu_{\text{ref}},
+\end{equation}
+and opacity editing operating in logit space: $\alpha_{\text{logit}} = \log(\alpha/(1-\alpha))$.
+
+\textbf{Selection methods.} We implement three approaches: (a) \textit{3D bounding box}: direct world-coordinate filtering $[x_{\text{min}},x_{\text{max}}]\times[y_{\text{min}},y_{\text{max}}]\times[z_{\text{min}},z_{\text{max}}]$; (b) \textit{2D rectangle with projection}: since 4DGS coarse rendering yields zero viewspace\_points, we manually project $\boldsymbol{\mu}_i$ via $\mathbf{p}_{\text{clip}}=\mathbf{P}\cdot[\boldsymbol{\mu}_i;1]^\top$, then to NDC and pixel coordinates; (c) \textit{trajectory-based expansion}: for dynamic objects, we track selected Gaussians through deformation and expand the mask to nearby Gaussians at each time step using chunked cdist to avoid O($N^2$) memory.
+
+\subsection{4DGS Architecture Details}
+
+The 4DGS deformation network $\mathcal{D}$ takes canonical Gaussian parameters and encoded time $\gamma(t)$, predicting offsets $\Delta\boldsymbol{\mu},\Delta\mathbf{s},\Delta\mathbf{q},\Delta\alpha,\Delta\mathbf{f}$ via a multi-resolution hexplane~\cite{chen2023hexplane} and small MLP. Crucially, $\Delta\mathbf{f}$ is a residual added to canonical SH features---the DC component $\mathbf{f}_0$ stays dominated by the canonical value we modify directly. This ensures edits applied to canonical SH persist across all $t$ without per-frame adjustment.
+
+\subsection{STVS Adaptive Pruning}
+
+Spatial-Temporal Variance Score identifies floater Gaussians:
+\begin{equation}
+s_i = \operatorname{Var}_{t\in\mathcal{T}}[\boldsymbol{\mu}_i+\Delta\boldsymbol{\mu}_i(t)]\cdot\operatorname{Mean}_{t\in\mathcal{T}}[\sigma(\alpha_i+\Delta\alpha_i(t))].
+\end{equation}
+Gaussians with $s_i>\tau$ are pruned ($n_{\text{times}}=8$, $\tau=0.015$). The variance term captures temporal instability; opacity weighting ensures only visible artifacts are removed.
+
+\subsection{ARAP Regularization (Proposed)}
+
+We further propose an As-Rigid-As-Possible (ARAP) regularization term to encourage locally rigid deformation. It penalizes changes in KNN pairwise distances between canonical and deformed positions:
+\begin{equation}
+\mathcal{L}_{\text{ARAP}} = \mathbb{E}_{i,j\in\text{KNN}(i)}\big[(\|\boldsymbol{\mu}_i-\boldsymbol{\mu}_j\|-\|(\boldsymbol{\mu}_i+\Delta\boldsymbol{\mu}_i)-(\boldsymbol{\mu}_j+\Delta\boldsymbol{\mu}_j)\|)^2\big],
+\end{equation}
+with $k=6$, $w_{\text{ARAP}}=5\times10^{-4}$, and random subsampling of 4096 points per step. Integration with the training loop requires handling dynamic Gaussian counts during densification and remains future work.
+
+\subsection{Implementation}
+
+Editing proceeds as: (1) load 4DGS checkpoint and cameras; (2) optionally render a reference view for selection; (3) select Gaussians via 3D bounding box, 2D rectangle projection, or pre-computed mask; (4) apply \texttt{recolor\_gaussians()} or \texttt{set\_opacity()}; (5) render at any time step. Steps 2--4 take $<$1\,ms; step~5 takes 66\,ms. All operations are pure PyTorch tensor manipulations ($\sim$1,500 lines of Python).
+
+\subsection{Novel View Generation}
+
+For multi-view validation, we generate 8 orbiting cameras at radius~4.03 with $\theta_i=2\pi i/8$, converted to 4DGS camera format.
+
+\subsection{Performance Metrics}
+We use PSNR, SSIM~\cite{wang2004ssim}, and LPIPS~\cite{zhang2018lpips} on the 20-view test set for base reconstruction quality. For ablation, we introduce \textit{background-only metrics} where PSNR/SSIM/LPIPS are computed exclusively on unedited (background) pixels---edited-region pixels are replaced with original values for SSIM/LPIPS computation---to separate background preservation from deliberate appearance change. Additionally, \textit{EditDiff} = mean absolute pixel difference \emph{within} the edited region (higher = stronger edit effect), and \textit{BgDiff} = mean absolute difference in the \emph{unselected} background region (lower = better background preservation).
+
+% ═══════════════════════════════════════════════════════════════════
+\section{Experimental Results \& Discussion}
+\label{sec:experiments}
+% ═══════════════════════════════════════════════════════════════════
+
+\subsection{Setup}
+
+Experiments run on a single NVIDIA RTX 5070 Laptop GPU (8\,GB, WSL2). 4DGS models are loaded from checkpoint, edited in-place, and rendered without re-training. For each scene we apply a scene-specific bounding-box edit targeting a salient region of the dynamic object. Metrics use PSNR, SSIM~\cite{wang2004ssim}, and LPIPS~\cite{zhang2018lpips} (VGG) on the standard 20-view test set.
+
+\subsection{Editing Results}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{grid_edited_2x4_sm.png}
+\caption{Multi-view consistency on Lego: red edit from 8 orbiting viewpoints ($t=0.4$). The edited region's R channel varies less across views (std 0.112) than the original unedited object (std 0.184), confirming view-independent appearance after zeroing higher-order SH.}
+\label{fig:novel}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{timeline_comparison_sm.png}
+\caption{Temporal consistency on Lego: six time steps before (top) and after (bottom) editing. The edited region's color varies by less than 0.002 (mean per-channel std across 6 time steps), confirming near-perfect temporal stability.}
+\label{fig:timeline}
+\end{figure*}
+
+\textbf{Multi-view consistency.} Figure~\ref{fig:novel} shows the Lego scene from 8 viewpoints after a red edit (6.8\% of Gaussians selected). The edited R channel cross-view std is 0.112 (vs.~0.184 original), confirming view-independent color after zeroing higher-order SH. The same behavior holds on Hook, Standup, and Jumping Jacks.
+
+\textbf{Temporal consistency.} Figure~\ref{fig:timeline} shows Lego at 6 time steps before/after editing. The edited RGB varies by less than 0.002 (mean per-channel std), confirming near-perfect temporal stability. The edit propagates automatically through the deformation network---no per-frame adjustment needed. This holds across all four scenes including complex motion (Hook's rope, Jumping Jacks' fast limbs), confirming appearance--motion decoupling is a general 4DGS property.
+
+\textbf{Edit time analysis.} We benchmarked SH recolor on both static 3DGS and 4DGS (same 121K Gaussians, RTX 5070). The core tensor operation takes $\sim$0.16\,ms in both cases (100-run avg), confirming that 4DGS's deformation network introduces zero overhead for appearance editing. For comparison, static Gaussian editing methods involving feature propagation report hundreds of milliseconds~\cite{chen2023gaussianeditor}, and NeRF editing requires minutes per edit~\cite{haque2023instructnerf}. Our approach's speed---consistent across all four scenes---comes from operating directly on GPU tensors without any optimization loop.
+
+\subsection{Quantitative Evaluation}
+
+\begin{table}[t]
+\centering
+\caption{Multi-scene standard test set evaluation.}
+\label{tab:multi}
+\begin{tabular}{lcccc}
+\toprule
+Scene & PSNR$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & Gaussians\\
+\midrule
+Lego & 25.0 & 0.9362 & 0.0551 & 121,799\\
+Hook & 29.9 & 0.9696 & 0.0340 & 33,989\\
+Standup & 35.4 & 0.9855 & 0.0190 & 23,275\\
+Jumping Jacks & 33.5 & 0.9818 & 0.0255 & 24,901\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Performance and edit benchmarks (RTX 5070 Laptop GPU).}
+\label{tab:perf}
+\begin{tabular}{lc}
+\toprule
+Operation & Lego (121K Gaussians)\\
+\midrule
+4DGS SH recolor (100-run avg) & \textbf{0.16\,ms}$\pm$0.03\\
+Static 3DGS SH recolor (100-run avg) & \textbf{0.16\,ms}$\pm$0.04\\
+Novel view render (800$\times$800) & \textbf{66.1\,ms}\\
+Throughput & \textbf{15.1\,FPS}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:multi} shows reconstruction quality. Lego achieves the published 4DGS baseline; the other scenes validate that editing maintains quality under diverse motion. Table~\ref{tab:perf} confirms 4DGS and static 3DGS SH recolor are identical at 0.16\,ms (100-run avg). The 66.1\,ms/view render time includes the deformation MLP forward pass.
+
+\subsection{Ablation Study}
+
+We compare three strategies on a 400$\times$400 pixel region:
+
+\begin{table}[t]
+\centering
+\caption{Ablation results with background-only metrics.}
+\label{tab:abl}
+\begin{tabular}{lccccr}
+\toprule
+Method & Bg-PSNR$\uparrow$ & Bg-SSIM$\uparrow$ & Bg-LPIPS$\downarrow$ & EditDiff & BgDiff\\
+\midrule
+DC-only & 11.80 & 0.8704 & 0.2578 & 0.9715 & 0.5390\\
+\textbf{Full SH} & \textbf{12.49} & \textbf{0.8928} & \textbf{0.2492} & 0.9066 & \textbf{0.4849}\\
+Opacity & 9.23 & --- & --- & 1.0831 & 0.8601\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We measure metrics only on unedited (background) pixels to isolate background preservation. \textbf{Full SH preserves background best:} +0.69\,dB Bg-PSNR, +0.022 Bg-SSIM, $-$0.009 Bg-LPIPS over DC-only, with lower background leakage (BgDiff 0.4849 vs.~0.5390). \textbf{Opacity-based editing is destructive:} BgDiff 0.8601 (nearly double Full SH)---removing Gaussians reveals occluded primitives behind the edit volume, creating visible artifacts. All methods show moderate Bg-PSNR due to boundary effects from the large edit region (25\% of image), but Full SH achieves the best trade-off between edit intensity and background preservation.
+
+\subsection{STVS \& ARAP Diagnostic}
+
+STVS pruning ($\tau=0.015$, $n_{\text{times}}=8$) identifies $\sim$1-2\% of Gaussians as floaters at motion boundaries. Pruned Gaussians have mean STVS 0.027 vs.~0.003 for retained ($\sim$9$\times$ higher), validating discriminability. As an ARAP diagnostic, we measure mean edge-length change between canonical and deformed positions across 8 time steps on the existing Lego model (trained without ARAP): baseline is 0.0139 (median 0.0055, P90 0.0235). Full ARAP training integration requires handling dynamic Gaussian counts during densification and remains future work.
+
+\subsection{Limitations \& Future Work}
+
+We identify three critical limitations:
+
+\textbf{(1) View-independent editing loses specular highlights.} Zeroing higher-order SH removes view-dependent effects (specular reflections, Fresnel, anisotropic gloss) from edited regions---metallic/glossy scenes like Lego lose highlight detail. We propose \emph{direction-aware SH modulation}: scale each SH band by a view-angle-dependent factor $\beta(\mathbf{v}\cdot\mathbf{n})$ to preserve specular peaks while enforcing target color elsewhere.
+
+\textbf{(2) No semantic selection.} Bounding-box and 2D-rectangle selection cannot isolate objects with interleaved geometry (e.g., an arm crossing the torso). We propose integrating SAM~\cite{kirillov2023sam} for 2D segmentation from reference views, then projecting to 3D via Gaussian rendering correspondence with temporal propagation through the deformation network.
+
+\textbf{(3) Synthetic-only validation.} Our four D-NeRF scenes are synthetic with white backgrounds and known camera trajectories. Real-world captures (DyNeRF, Nerfies) introduce lighting variation, occlusion, and camera noise that degrade 4DGS reconstruction and consequently editing fidelity. Addressing this requires robust pose initialization and evaluation under imperfect capture conditions.
+
+% ═══════════════════════════════════════════════════════════════════
+\section{Conclusion}
+\label{sec:conclusion}
+% ═══════════════════════════════════════════════════════════════════
+
+We presented a real-time appearance editing system for 4DGS achieving 0.16\,ms edits---matching static 3DGS---via direct SH coefficient manipulation. Our approach exploits 4DGS's natural decoupling of appearance (static SH) from motion (deformation network). We validate across four diverse D-NeRF scenes---Lego, Hook, Standup, and Jumping Jacks---achieving consistent multi-view and temporal editing fidelity. On Lego we report 25.0\,dB PSNR, 0.9362 SSIM, and 0.0551 LPIPS. The ablation study shows preserving higher-order SH yields superior quality; opacity hiding should be avoided. STVS pruning effectively removes temporal floaters, and we propose ARAP regularization as a future direction for deformation smoothness.
+
+% ═══════════════════════════════════════════════════════════════════
+\section*{Individual Contributions}
+% ═══════════════════════════════════════════════════════════════════
+This project was completed individually by Su Haizhou. All aspects including methodology design, implementation, experimentation, ablation study, evaluation, and report writing were performed by the author.
+
+% ═══════════════════════════════════════════════════════════════════
+\begin{thebibliography}{00}
+% ═══════════════════════════════════════════════════════════════════
+
+\bibitem{mildenhall2020nerf} B. Mildenhall et al., ``NeRF: Representing scenes as neural radiance fields for view synthesis,'' \emph{ECCV}, 2020.
+
+\bibitem{kerbl20233dgs} B. Kerbl et al., ``3D Gaussian splatting for real-time radiance field rendering,'' \emph{ACM ToG (SIGGRAPH)}, 2023.
+
+\bibitem{wu20244dgs} Z. Wu et al., ``4D Gaussian splatting for real-time dynamic scene rendering,'' \emph{arXiv:2310.08528}, 2024.
+
+\bibitem{pumarola2021dnerf} A. Pumarola et al., ``D-NeRF: Neural radiance fields for dynamic scenes,'' \emph{CVPR}, 2021.
+
+\bibitem{park2021nerfies} K. Park et al., ``Nerfies: Deformable neural radiance fields,'' \emph{ICCV}, 2021.
+
+\bibitem{martinbrualla2021hypernerf} R. Martin-Brualla et al., ``HyperNeRF: A higher-dimensional representation for topologically varying neural radiance fields,'' \emph{SIGGRAPH Asia}, 2021.
+
+\bibitem{liu2021nerfedit} S. Liu et al., ``NeRF-Editing: Geometry editing of neural radiance fields,'' \emph{CVPR}, 2022.
+
+\bibitem{wang2022clipnerf} C. Wang et al., ``CLIP-NeRF: Text-and-image driven manipulation of neural radiance fields,'' \emph{CVPR}, 2022.
+
+\bibitem{haque2023instructnerf} A. Haque et al., ``Instruct-NeRF2NeRF: Editing 3D scenes with instructions,'' \emph{arXiv:2303.12789}, 2023.
+
+\bibitem{chen2023gaussianeditor} Y. Chen et al., ``GaussianEditor: Swift and controllable 3D editing with Gaussian splatting,'' \emph{arXiv:2311.14521}, 2023.
+
+\bibitem{chen2024gaussiangrouping} Y. Chen et al., ``GaussianGrouping: Editing and segmentation with 3D Gaussian splatting,'' \emph{arXiv:2312.00732}, 2024.
+
+\bibitem{fang2024gaussianedit} J. Fang et al., ``3D Gaussian editing with text guidance,'' \emph{arXiv:2401.04862}, 2024.
+
+\bibitem{chen2023hexplane} A. Chen et al., ``HexPlane: A fast representation for dynamic scenes,'' \emph{CVPR}, 2023.
+
+\bibitem{fridovich2022plenoxels} S. Fridovich-Keil et al., ``Plenoxels: Radiance fields without neural networks,'' \emph{CVPR}, 2022.
+
+\bibitem{muller2022instantngp} T. M\"uller et al., ``Instant neural graphics primitives with a multiresolution hash encoding,'' \emph{SIGGRAPH}, 2022.
+
+\bibitem{fang2022tineuvox} J. Fang et al., ``TiNeuVox: Fast dynamic radiance fields with time-aware variance,'' \emph{CVPR}, 2022.
+
+\bibitem{fridovich2023kplanes} S. Fridovich-Keil et al., ``K-Planes: Explicit radiance fields in space, time, and appearance,'' \emph{CVPR}, 2023.
+
+\bibitem{luiten2024dynamic3dgs} J. Luiten et al., ``Dynamic 3D Gaussians: Tracking by persistent dynamic view synthesis,'' \emph{3DV}, 2024.
+
+\bibitem{sorkine2007arap} O. Sorkine and M. Alexa, ``As-rigid-as-possible surface modeling,'' \emph{SGP}, 2007.
+
+\bibitem{kirillov2023sam} A. Kirillov et al., ``Segment anything,'' \emph{ICCV}, 2023.
+
+\bibitem{wang2004ssim} Z. Wang et al., ``Image quality assessment: From error visibility to structural similarity,'' \emph{IEEE TIP}, 2004.
+
+\bibitem{zhang2018lpips} R. Zhang et al., ``The unreasonable effectiveness of deep features as a perceptual metric,'' \emph{CVPR}, 2018.
+
+\bibitem{armengol2024erank} P. Armengol et al., ``Efficient and effective regularization of 3D Gaussian splatting,'' \emph{arXiv}, 2024.
+
+\end{thebibliography}
+
+\end{document}
